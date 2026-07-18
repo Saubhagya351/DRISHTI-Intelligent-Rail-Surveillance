@@ -3,6 +3,8 @@
 #include <ArduinoWebsockets.h>
 #include <ArduinoJson.h>
 #include <ESP32Servo.h>
+#include "soc/soc.h"
+#include "soc/rtc_cntl_reg.h"
 
 // --- PIN DEFINITIONS ---
 #define PIN_IR_LEFT     34 // From image table
@@ -26,8 +28,17 @@
 
 #define PWM_FREQ 5000
 #define PWM_RES 8
-#define PWM_CH_ENA 0
-#define PWM_CH_ENB 1
+// FIX (servo not rotating): these were 0 and 1. ESP32Servo's internal
+// channel allocator has no visibility into raw ledcSetup()/ledcAttachPin()
+// calls made outside the library, so when ultrasonicServo.attach() ran it
+// was also requesting channel 0 -- the same channel ENA was already using.
+// Whichever side re-wrote that channel's config last won, and the 100Hz
+// MotorControlTask writes were stomping the servo's pulse width every
+// cycle, so the servo never visibly moved. Moving the motors to channels
+// 2/3 removes any chance of overlap with whatever channel the Servo
+// library grabs for itself.
+#define PWM_CH_ENA 4
+#define PWM_CH_ENB 5
 
 // --- CONSTANTS ---
 const char* WIFI_SSID = "VICHARAK 13R";
@@ -35,8 +46,8 @@ const char* WIFI_PASSWORD = "12345678";
 const char* HUB_WS_URL = "ws://10.122.60.140:3000"; // Update to match backend IP
 const String TRAIN_ID = "B";
 
-const int SAFE_STOP_DISTANCE_CM = 25; // 25cm stop threshold
-const int CRITICAL_STOP_DISTANCE_CM = 10; // 10cm emergency brake — instant stop, no evaluation
+const int SAFE_STOP_DISTANCE_CM = 30; // 30cm stop threshold
+const int CRITICAL_STOP_DISTANCE_CM = 20; // 20cm emergency brake — instant stop, no evaluation
 
 // FIX (nit): IR debounce — require N consecutive matching samples before
 // trusting a state change, to stop ADC noise from inflating transitionCount.
@@ -87,6 +98,7 @@ void StateMachineTask(void *pvParameters);
 void MotorControlTask(void *pvParameters);
 
 void setup() {
+  WRITE_PERI_REG(RTC_CNTL_BROWN_OUT_REG, 0); // Disable brownout detector
   Serial.begin(115200);
 
   pinMode(PIN_IR_LEFT, INPUT);
@@ -95,29 +107,43 @@ void setup() {
   pinMode(PIN_TRIG, OUTPUT);
   pinMode(PIN_ECHO, INPUT);
 
+  // FIX (boot spin): Force all motor pins LOW immediately to prevent
+  // GPIO5 default-HIGH from spinning the left motor during boot.
+  digitalWrite(PIN_L298_IN1, LOW); digitalWrite(PIN_L298_IN2, LOW);
+  digitalWrite(PIN_L298_IN3, LOW); digitalWrite(PIN_L298_IN4, LOW);
+
   pinMode(PIN_L298_IN1, OUTPUT);
   pinMode(PIN_L298_IN2, OUTPUT);
   pinMode(PIN_L298_IN3, OUTPUT);
   pinMode(PIN_L298_IN4, OUTPUT);
 
-  ledcSetup(PWM_CH_ENA, PWM_FREQ, PWM_RES);
-  ledcAttachPin(PIN_L298_ENA, PWM_CH_ENA);
-
-  ledcSetup(PWM_CH_ENB, PWM_FREQ, PWM_RES);
-  ledcAttachPin(PIN_L298_ENB, PWM_CH_ENB);
+  // Force LOW again after pinMode to be absolutely sure
+  digitalWrite(PIN_L298_IN1, LOW); digitalWrite(PIN_L298_IN2, LOW);
+  digitalWrite(PIN_L298_IN3, LOW); digitalWrite(PIN_L298_IN4, LOW);
 
   pinMode(PIN_BUZZER, OUTPUT);
   pinMode(PIN_LED_GREEN, OUTPUT);
   pinMode(PIN_LED_RED, OUTPUT);
 
-  // Allow allocation of all timers for ESP32Servo to prevent PWM conflicts
-  ESP32PWM::allocateTimer(0);
-  ESP32PWM::allocateTimer(1);
-  ESP32PWM::allocateTimer(2);
+  digitalWrite(PIN_BUZZER, LOW);
+  digitalWrite(PIN_LED_GREEN, LOW);
+  digitalWrite(PIN_LED_RED, LOW);
+
+  // Servo Initialization (Isolated on Timer 3)
+  // We use the ESP32Servo library for maximum stability, but force it onto
+  // Timer 3 so it never conflicts with the Motors (Timer 2).
   ESP32PWM::allocateTimer(3);
-  
-  ultrasonicServo.setPeriodHertz(50); // Standard 50Hz servo frequency
-  ultrasonicServo.attach(PIN_SERVO, 500, 2400); // Attach with standard min/max pulse widths
+  ultrasonicServo.setPeriodHertz(50);
+  // Give extra "power" by expanding the PWM limits to maximum physical throw
+  ultrasonicServo.attach(PIN_SERVO, 400, 2500);
+  ultrasonicServo.write(90); // Center position
+
+  // Motor PWM on channels 4/5 (Timer 2) at 5kHz, 8-bit
+  ledcSetup(PWM_CH_ENA, PWM_FREQ, PWM_RES);
+  ledcAttachPin(PIN_L298_ENA, PWM_CH_ENA);
+
+  ledcSetup(PWM_CH_ENB, PWM_FREQ, PWM_RES);
+  ledcAttachPin(PIN_L298_ENB, PWM_CH_ENB);
 
   statusMutex = xSemaphoreCreateMutex();
 
@@ -138,7 +164,7 @@ void loop() {
 
 void TrackSensingTask(void *pvParameters) {
   TickType_t xLastWakeTime = xTaskGetTickCount();
-  const TickType_t xFrequency = pdMS_TO_TICKS(20); // 50Hz
+  const TickType_t xFrequency = pdMS_TO_TICKS(10); // 100Hz for better dotted line detection
 
   int lastState = -1;
   int transitionCount = 0;
@@ -155,7 +181,7 @@ void TrackSensingTask(void *pvParameters) {
     // Read sensors
     int l = analogRead(PIN_IR_LEFT) > 2000 ? 1 : 0;
     int r = analogRead(PIN_IR_RIGHT) > 2000 ? 1 : 0;
-    int rawState = (l == 1 && r == 1) ? 1 : 0;
+    int rawState = (l == 1 || r == 1) ? 1 : 0; // OR logic for high sensitivity
 
     // Detect if train is completely off track (both sensors see black/air)
     if (l == 1 && r == 1) {
@@ -171,15 +197,7 @@ void TrackSensingTask(void *pvParameters) {
       }
     }
 
-    // FIX: push into debounce ring buffer, only accept a state once it
-    // has a clear majority over the last N samples (kills single-sample noise)
-    debounceBuf[debounceIdx] = rawState;
-    debounceIdx = (debounceIdx + 1) % IR_DEBOUNCE_SAMPLES;
-    if (debounceCount < IR_DEBOUNCE_SAMPLES) debounceCount++;
-
-    int sum = 0;
-    for (int i = 0; i < debounceCount; i++) sum += debounceBuf[i];
-    int currentState = (sum * 2 > debounceCount) ? 1 : 0; // majority vote
+    int currentState = rawState; // Removed debounce for faster dotted line detection
 
     if (lastState != -1 && currentState != lastState) {
       transitionCount++;
@@ -188,7 +206,8 @@ void TrackSensingTask(void *pvParameters) {
 
     if (millis() - lastReset > 2000) { // Every 2 seconds evaluate
       if (status.state == MOVING && offTrackCounter <= 50) {
-        char detectedTrack = (transitionCount >= 2) ? 'B' : 'A';
+        // Dotted line (Track B) generates many transitions. Solid (Track A) generates 0-2 from wiggles.
+        char detectedTrack = (transitionCount >= 3) ? 'B' : 'A';
         if (xSemaphoreTake(statusMutex, portMAX_DELAY)) {
            status.track = detectedTrack;
            xSemaphoreGive(statusMutex);
@@ -211,14 +230,27 @@ static void emergencyBrake() {
 }
 
 int readUltrasonic() {
-  digitalWrite(PIN_TRIG, LOW);
-  delayMicroseconds(2);
-  digitalWrite(PIN_TRIG, HIGH);
-  delayMicroseconds(10);
-  digitalWrite(PIN_TRIG, LOW);
-  long duration = pulseIn(PIN_ECHO, HIGH, 30000);
-  int distance = (duration / 2) / 29.1;
-  return (distance == 0 || distance > 400) ? 999 : distance;
+  int readings[3];
+  for(int i = 0; i < 3; i++) {
+    digitalWrite(PIN_TRIG, LOW);
+    delayMicroseconds(2);
+    digitalWrite(PIN_TRIG, HIGH);
+    delayMicroseconds(10);
+    digitalWrite(PIN_TRIG, LOW);
+    long duration = pulseIn(PIN_ECHO, HIGH, 30000);
+    int dist = (duration / 2) / 29.1;
+
+    // Ignore 0 (timeout) or <= 2cm (usually noise/self-reflection)
+    readings[i] = (dist <= 2 || dist > 400) ? 999 : dist;
+    vTaskDelay(pdMS_TO_TICKS(5));
+  }
+
+  // Median filter to remove single false-positive spikes
+  if (readings[0] > readings[1]) { int t = readings[0]; readings[0] = readings[1]; readings[1] = t; }
+  if (readings[1] > readings[2]) { int t = readings[1]; readings[1] = readings[2]; readings[2] = t; }
+  if (readings[0] > readings[1]) { int t = readings[0]; readings[0] = readings[1]; readings[1] = t; }
+
+  return readings[1];
 }
 
 void ObstacleSensingTask(void *pvParameters) {
@@ -228,34 +260,42 @@ void ObstacleSensingTask(void *pvParameters) {
   unsigned long lastObstacleSeen = 0;
 
   while (true) {
-    int currentAngle = angles[angleIdx];
-    ultrasonicServo.write(currentAngle);
-    vTaskDelay(pdMS_TO_TICKS(150)); // Give it time to rotate cleanly to the step
-
-    int distance = readUltrasonic();
-
+    // Only read distance if moving or blocked
+    bool isMoving = false;
+    bool isBlocked = false;
     bool isMovingForward = false;
     bool isMovingBackward = false;
-    bool isStopped = false;
+
     if (xSemaphoreTake(statusMutex, portMAX_DELAY)) {
+      isMoving = (status.state == MOVING);
+      isBlocked = (status.state == OBSTACLE_DETECTED || status.state == BLOCKED || status.state == OBSTACLE_EVALUATING);
       isMovingForward = (status.state == MOVING && status.manualDir != DIR_BACKWARD);
       isMovingBackward = (status.state == MOVING && status.manualDir == DIR_BACKWARD);
-      isStopped = (status.state == MANUAL_STOPPED);
       xSemaphoreGive(statusMutex);
     }
 
+    if (!isMoving && !isBlocked) {
+      ultrasonicServo.write(90); // Park at center when idle
+      angleIdx = 3;
+      vTaskDelay(pdMS_TO_TICKS(100)); // Sleep while idle
+      continue;
+    }
+
+    // Read distance FIRST
+    int distance = readUltrasonic();
+
+    // Logic based on distance
     if (distance < CRITICAL_STOP_DISTANCE_CM && distance > 0) {
       lastObstacleSeen = millis();
-      
-      // Do not block if we are actively reversing away from it
+
       if (!isMovingBackward) {
         if (isMovingForward) {
            emergencyBrake();
         }
-        
+
         if (xSemaphoreTake(statusMutex, portMAX_DELAY)) {
           status.distanceCm = distance;
-          status.angleDeg = currentAngle;
+          status.angleDeg = angles[angleIdx];
           status.state = OBSTACLE_DETECTED;
           status.needsBlockAlert = true;
           status.blockAlertDistanceCm = distance;
@@ -265,9 +305,8 @@ void ObstacleSensingTask(void *pvParameters) {
     } else {
       if (xSemaphoreTake(statusMutex, portMAX_DELAY)) {
         status.distanceCm = distance;
-        status.angleDeg = currentAngle;
-        
-        // Clear obstacle state ONLY if 2 seconds have passed since we last saw ANY obstacle
+        status.angleDeg = angles[angleIdx];
+
         if (status.state == OBSTACLE_DETECTED || status.state == BLOCKED) {
            if (millis() - lastObstacleSeen > 2000) {
                status.state = MANUAL_STOPPED;
@@ -277,12 +316,19 @@ void ObstacleSensingTask(void *pvParameters) {
       }
     }
 
-    if (!isStopped) {
+    // Servo Sweep Logic at the END
+    if (isMoving) {
       angleIdx += angleDir;
       if (angleIdx >= 6 || angleIdx <= 0) angleDir = -angleDir;
     } else {
-      angleIdx = 3; // Force 90 degrees when fully stopped
+      angleIdx = 3; // Park at center when blocked
     }
+    
+    ultrasonicServo.write(angles[angleIdx]);
+    
+    // Wait for servo to physically move before the next read
+    unsigned long delayTime = isMoving ? 120 : 400; // Slower poll when blocked
+    vTaskDelay(pdMS_TO_TICKS(delayTime));
   }
 }
 
@@ -331,6 +377,7 @@ void CommTask(void *pvParameters) {
   Serial.print("Connecting to WiFi: ");
   Serial.println(WIFI_SSID);
 
+  WiFi.setSleep(false); // Disable WiFi power save to prevent random TCP disconnects
   WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
   while (WiFi.status() != WL_CONNECTED) {
     vTaskDelay(pdMS_TO_TICKS(500));
@@ -371,6 +418,13 @@ void CommTask(void *pvParameters) {
     }
 
     client.poll();
+
+    // Send Ping every 5 seconds to keep WebSocket alive through routers/firewalls
+    static unsigned long lastPing = 0;
+    if (millis() - lastPing > 5000) {
+      lastPing = millis();
+      client.ping();
+    }
 
     // Send Telemetry
     static unsigned long lastSend = 0;
@@ -470,6 +524,11 @@ void StateMachineTask(void *pvParameters) {
         status.state = MANUAL_STOPPED; // Fail-safe default
       }
 
+      // Clear stale distance when idle so pressing FORWARD won't instantly block
+      if (status.state == MANUAL_STOPPED) {
+        status.distanceCm = 999;
+      }
+
       // FIX #2: only MOVING reacts to obstacles; the old "|| MANUAL_STOPPED"
       // outer check did nothing (inner branch required MOVING anyway) and
       // was misleading. Collapsed into a single clear condition.
@@ -556,10 +615,16 @@ void StateMachineTask(void *pvParameters) {
 }
 
 void MotorControlTask(void *pvParameters) {
+  int currentPwmA = 0;
+  int currentPwmB = 0;
+  const int RAMP_STEP = 15; // Increase PWM by 15 each cycle (reaches 127 in ~85ms)
+
   while (true) {
     if (xSemaphoreTake(statusMutex, portMAX_DELAY)) {
       if (status.state != MOVING) {
         // Stop motors completely
+        currentPwmA = 0;
+        currentPwmB = 0;
         ledcWrite(PWM_CH_ENA, 0);
         ledcWrite(PWM_CH_ENB, 0);
         digitalWrite(PIN_L298_IN1, LOW); digitalWrite(PIN_L298_IN2, LOW);
@@ -567,45 +632,54 @@ void MotorControlTask(void *pvParameters) {
         status.speedPwm = 0;
       } else {
         // Manual Control directional driving
-        int baseSpeed = 255; // Max speed to prevent stalling
-        int turnSpeed = 255; // NOTE: identical to baseSpeed today — if turns are
-                              // meant to run slower for control, set this separately.
+        int targetSpeed = 102; // 40% max speed (gives more power to servo)
+        int turnSpeed = 102;
+
+        int targetA = 0, targetB = 0;
 
         if (status.manualDir == DIR_FORWARD) {
-          ledcWrite(PWM_CH_ENA, baseSpeed);
-          ledcWrite(PWM_CH_ENB, baseSpeed);
+          targetA = targetSpeed; targetB = targetSpeed;
           digitalWrite(PIN_L298_IN1, HIGH); digitalWrite(PIN_L298_IN2, LOW);
           digitalWrite(PIN_L298_IN3, HIGH); digitalWrite(PIN_L298_IN4, LOW);
         } else if (status.manualDir == DIR_BACKWARD) {
-          ledcWrite(PWM_CH_ENA, baseSpeed);
-          ledcWrite(PWM_CH_ENB, baseSpeed);
-          digitalWrite(PIN_L298_IN1, LOW); digitalWrite(PIN_L298_IN2, HIGH); // Left backward
-          digitalWrite(PIN_L298_IN3, LOW); digitalWrite(PIN_L298_IN4, HIGH); // Right backward
+          targetA = targetSpeed; targetB = targetSpeed;
+          digitalWrite(PIN_L298_IN1, LOW); digitalWrite(PIN_L298_IN2, HIGH);
+          digitalWrite(PIN_L298_IN3, LOW); digitalWrite(PIN_L298_IN4, HIGH);
         } else if (status.manualDir == DIR_LEFT) {
-          // FIX (reported bug): pressing LEFT was turning the vehicle right.
-          // Swapped the IN1-4 pattern with what was previously under
-          // DIR_RIGHT. If it's still backwards after this, the mismatch is
-          // downstream of here (see notes below) — don't re-swap this block
-          // again, fix it at the wiring/labeling layer instead.
-          ledcWrite(PWM_CH_ENA, turnSpeed);
-          ledcWrite(PWM_CH_ENB, turnSpeed);
-          digitalWrite(PIN_L298_IN1, HIGH); digitalWrite(PIN_L298_IN2, LOW); // Left forward
-          digitalWrite(PIN_L298_IN3, LOW); digitalWrite(PIN_L298_IN4, HIGH); // Right backward
+          targetA = turnSpeed; targetB = turnSpeed;
+          digitalWrite(PIN_L298_IN1, HIGH); digitalWrite(PIN_L298_IN2, LOW);
+          digitalWrite(PIN_L298_IN3, LOW); digitalWrite(PIN_L298_IN4, HIGH);
         } else if (status.manualDir == DIR_RIGHT) {
-          ledcWrite(PWM_CH_ENA, turnSpeed);
-          ledcWrite(PWM_CH_ENB, turnSpeed);
-          digitalWrite(PIN_L298_IN1, LOW); digitalWrite(PIN_L298_IN2, HIGH); // Left backward
-          digitalWrite(PIN_L298_IN3, HIGH); digitalWrite(PIN_L298_IN4, LOW); // Right forward
+          targetA = turnSpeed; targetB = turnSpeed;
+          digitalWrite(PIN_L298_IN1, LOW); digitalWrite(PIN_L298_IN2, HIGH);
+          digitalWrite(PIN_L298_IN3, HIGH); digitalWrite(PIN_L298_IN4, LOW);
         } else { // DIR_STOP
-          ledcWrite(PWM_CH_ENA, 0);
-          ledcWrite(PWM_CH_ENB, 0);
+          targetA = 0; targetB = 0;
           digitalWrite(PIN_L298_IN1, LOW); digitalWrite(PIN_L298_IN2, LOW);
           digitalWrite(PIN_L298_IN3, LOW); digitalWrite(PIN_L298_IN4, LOW);
         }
-        status.speedPwm = baseSpeed;
+
+        // Soft-start ramp: gradually increase PWM to prevent brownout
+        if (currentPwmA < targetA) {
+          currentPwmA += RAMP_STEP;
+          if (currentPwmA > targetA) currentPwmA = targetA;
+        } else if (currentPwmA > targetA) {
+          currentPwmA = targetA; // instant stop is fine
+        }
+
+        if (currentPwmB < targetB) {
+          currentPwmB += RAMP_STEP;
+          if (currentPwmB > targetB) currentPwmB = targetB;
+        } else if (currentPwmB > targetB) {
+          currentPwmB = targetB;
+        }
+
+        ledcWrite(PWM_CH_ENA, currentPwmA);
+        ledcWrite(PWM_CH_ENB, currentPwmB);
+        status.speedPwm = currentPwmA;
       }
       xSemaphoreGive(statusMutex);
     }
-    vTaskDelay(pdMS_TO_TICKS(10)); // 100Hz motor control for instant response
+    vTaskDelay(pdMS_TO_TICKS(10)); // 100Hz motor control
   }
 }

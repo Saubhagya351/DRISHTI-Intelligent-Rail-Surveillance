@@ -1,6 +1,6 @@
-# RailGuard System Architecture
+# DRISHTI System Architecture
 
-The **RailGuard** project is a real-time IoT system designed to control and monitor automated robotic "trains" (or vehicles), featuring collision detection, telemetry monitoring, and manual overrides. 
+The **DRISHTI** project is a real-time IoT system designed to control and monitor automated robotic "trains" (or vehicles), featuring collision detection, telemetry monitoring, and manual overrides. 
 
 The system follows a three-tier architecture: 
 1. **Edge/Hardware Layer**: Physical trains running ESP8266 firmware.
